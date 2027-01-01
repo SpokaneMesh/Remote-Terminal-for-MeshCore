@@ -1,0 +1,319 @@
+"""Storage, CoreScope feed and API for repeater telemetry broadcasts."""
+
+import time
+from unittest.mock import patch
+
+import httpx
+import pytest
+
+from app.models import CONTACT_TYPE_REPEATER
+from app.repository import ContactRepository
+from app.repository.broadcast_telemetry import BroadcastTelemetryRepository, PacketMeta
+from app.services import telemetry_feed
+from app.telemetry_broadcast import decode_telemetry_payload
+
+SOURCE = "744f7c7f27327fdf"
+
+
+def _payload(marker: bytes, first_epoch: int, codes: list[int], interval: int = 30) -> bytes:
+    return (
+        marker
+        + bytes.fromhex(SOURCE)
+        + first_epoch.to_bytes(4, "little")
+        + interval.to_bytes(2, "little")
+        + bytes([len(codes)])
+        + bytes(codes)
+    )
+
+
+def _packet(payload: bytes) -> bytes:
+    # Direct route, RAW_CUSTOM, one 1-byte hop.
+    return bytes([0x3E, 0x01, 0xD0]) + payload
+
+
+def _recent_epoch(hours_ago: int) -> int:
+    now = int(time.time())
+    return now - now % 1800 - hours_ago * 3600
+
+
+def _corescope_record(raw: bytes, packet_hash: str, ts: int) -> dict:
+    from datetime import UTC, datetime
+
+    iso = datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "hash": packet_hash,
+        "raw_hex": raw.hex().upper(),
+        "timestamp": iso,
+        "first_seen": iso,
+        "observer_name": "N7JMV-RAVENS-RP",
+        "snr": 10,
+        "rssi": -87,
+        "payload_type": 15,
+    }
+
+
+@pytest.fixture(autouse=True)
+def _reset_feed_state():
+    telemetry_feed._state.statuses.clear()
+    yield
+    telemetry_feed._state.statuses.clear()
+
+
+async def test_record_dedupes_and_merges_overlapping_batches(test_db):
+    start = _recent_epoch(4)
+    first = decode_telemetry_payload(_payload(b"TVB1", start, [200, 210, 220]))
+    second = decode_telemetry_payload(_payload(b"TVB1", start + 1800, [0, 230, 240]))
+    meta = PacketMeta(packet_hash="scope4:aa", heard_at=start + 9000, origin="scope4", raw_hex="00")
+
+    assert await BroadcastTelemetryRepository.record(first, meta)
+    assert not await BroadcastTelemetryRepository.record(first, meta)  # same hash
+    assert await BroadcastTelemetryRepository.record(
+        second,
+        PacketMeta(packet_hash="scope4:bb", heard_at=start + 9900, origin="scope4", raw_hex="00"),
+    )
+
+    history = await BroadcastTelemetryRepository.get_history(SOURCE, start - 1)
+    by_epoch = {row["epoch"]: row for row in history}
+    assert len(by_epoch) == 4
+    # A later "missing" sample must not wipe out an earlier real reading.
+    assert by_epoch[start + 1800]["value"] == pytest.approx(1.88 + 2.08)
+    assert by_epoch[start + 5400]["value"] == pytest.approx(1.88 + 2.38)
+
+    sources = await BroadcastTelemetryRepository.list_sources()
+    assert len(sources) == 1
+    assert sources[0]["packet_count"] == 2
+    assert sources[0]["latest"]["battery"]["value"] == pytest.approx(4.26)
+    assert sources[0]["latest"]["temperature"] is None
+    assert sources[0]["last_observer"] is None
+
+
+async def test_poll_corescope_stores_only_telemetry_and_is_idempotent(test_db):
+    start = _recent_epoch(6)
+    telemetry = _packet(_payload(b"TTB1", start, [53, 60, 63]))
+    other = _packet(b"NOT TELEMETRY AT ALL")
+    seen_params = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/packets":
+            seen_params.append(dict(request.url.params))
+            return httpx.Response(
+                200,
+                json={
+                    "packets": [
+                        _corescope_record(telemetry, "6bc6ce8ed4569ac3", start + 7200),
+                        _corescope_record(other, "1111111111111111", start + 7300),
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        status = await telemetry_feed.poll_corescope(client, "scope4", "http://scope4")
+        assert status.last_error is None
+        assert status.packets_seen == 1
+        assert status.packets_stored == 1
+        status = await telemetry_feed.poll_corescope(client, "scope4", "http://scope4")
+        assert status.packets_stored == 1  # second poll found nothing new
+
+    assert seen_params[0]["type"] == "15"
+    assert seen_params[0]["order"] == "asc"
+    # Second poll resumes an hour before the newest packet instead of backfilling.
+    assert seen_params[1]["since"] == telemetry_feed._iso(start + 7200 - 3600)
+
+    sources = await BroadcastTelemetryRepository.list_sources()
+    assert sources[0]["last_observer"] == "N7JMV-RAVENS-RP"
+    assert sources[0]["last_origin"] == "scope4"
+    assert sources[0]["latest"]["temperature"]["value"] == 10.0
+
+
+async def test_poll_corescope_records_errors(test_db):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        status = await telemetry_feed.poll_corescope(client, "scope4", "http://scope4")
+    assert status.last_error and "502" in status.last_error
+    assert status.last_success_at is None
+
+
+async def test_resolve_names_prefers_contacts_then_corescope(test_db):
+    start = _recent_epoch(2)
+    other_source = "1122334455667788"
+    for sid, h in ((SOURCE, "a"), (other_source, "b")):
+        payload = _payload(b"TVB1", start, [200])
+        payload = payload[:4] + bytes.fromhex(sid) + payload[12:]
+        await BroadcastTelemetryRepository.record(
+            decode_telemetry_payload(payload),
+            PacketMeta(packet_hash=h, heard_at=start, origin="scope4", raw_hex="00"),
+        )
+    await ContactRepository.upsert(
+        {
+            "public_key": SOURCE + "00" * 24,
+            "name": "Mount Catherine",
+            "type": CONTACT_TYPE_REPEATER,
+            "flags": 0,
+            "direct_path": None,
+            "direct_path_len": -1,
+            "direct_path_hash_mode": -1,
+            "last_advert": None,
+            "lat": 47.36,
+            "lon": -121.36,
+            "last_seen": None,
+            "on_radio": False,
+            "last_contacted": None,
+            "first_seen": None,
+        }
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["q"] == other_source
+        return httpx.Response(
+            200, json={"nodes": [{"public_key": other_source + "ab" * 24, "name": "Far Away"}]}
+        )
+
+    with patch.object(
+        type(telemetry_feed.settings),
+        "telemetry_corescope_sources",
+        property(lambda self: [("scope4", "http://scope4")]),
+    ):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await telemetry_feed.resolve_names(client)
+
+    names = {s["source_id"]: s["name"] for s in await BroadcastTelemetryRepository.list_sources()}
+    assert names == {SOURCE: "Mount Catherine", other_source: "Far Away"}
+
+
+async def test_radio_packets_are_decoded_by_the_packet_processor(test_db):
+    from app.packet_processor import process_raw_packet
+
+    start = _recent_epoch(3)
+    raw = _packet(_payload(b"TVB1", start, [220, 221]))
+    with patch("app.packet_processor.broadcast_event", lambda *a, **k: None):
+        await process_raw_packet(raw, timestamp=start + 3600, snr=7.5, rssi=-90)
+
+    sources = await BroadcastTelemetryRepository.list_sources()
+    assert len(sources) == 1
+    assert sources[0]["last_origin"] == "radio"
+    assert sources[0]["last_snr"] == 7.5
+    assert sources[0]["last_hops"] == 1
+
+
+async def test_api_lists_sources_and_history(test_db, client):
+    start = _recent_epoch(5)
+    await BroadcastTelemetryRepository.record(
+        decode_telemetry_payload(_payload(b"TTB1", start, [55, 56])),
+        PacketMeta(
+            packet_hash="x", heard_at=start + 3600, origin="scope4", raw_hex="00", observer="obs"
+        ),
+    )
+    async with client:
+        response = await client.get("/api/broadcast-telemetry/sources")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["sources"][0]["source_id"] == SOURCE
+        assert body["sources"][0]["latest"]["temperature"]["value"] == 3.0
+
+        response = await client.get(f"/api/broadcast-telemetry/sources/{SOURCE}/history?days=7")
+        assert response.status_code == 200
+        body = response.json()
+        assert [s["value"] for s in body["samples"]] == [2.0, 3.0]
+        assert body["packets"][0]["observer"] == "obs"
+
+        assert (await client.get("/api/broadcast-telemetry/sources/zz/history")).status_code == 400
+        missing = await client.get("/api/broadcast-telemetry/sources/0000000000000000/history")
+        assert missing.status_code == 404
+
+
+# ── Favourites and delete (SpokaneMesh fork) ────────────────────────────────
+
+OTHER = "0123456789abcdef"
+
+
+def _payload_for(source: str, marker: bytes, first_epoch: int, codes: list[int]) -> bytes:
+    return (
+        marker
+        + bytes.fromhex(source)
+        + first_epoch.to_bytes(4, "little")
+        + (30).to_bytes(2, "little")
+        + bytes([len(codes)])
+        + bytes(codes)
+    )
+
+
+async def _store(source: str, heard_at: int, packet_hash: str, first_epoch: int | None = None):
+    first = first_epoch if first_epoch is not None else heard_at - 3600
+    return await BroadcastTelemetryRepository.record(
+        decode_telemetry_payload(_payload_for(source, b"TTB1", first, [55, 56])),
+        PacketMeta(packet_hash=packet_hash, heard_at=heard_at, origin="scope4", raw_hex="00"),
+    )
+
+
+async def test_favorites_sort_first_and_survive_new_packets(test_db):
+    start = _recent_epoch(6)
+    await _store(SOURCE, start, "a")  # older
+    await _store(OTHER, start + 3600, "b")  # newer: first by default
+    assert [s["source_id"] for s in await BroadcastTelemetryRepository.list_sources()] == [
+        OTHER,
+        SOURCE,
+    ]
+    assert await BroadcastTelemetryRepository.set_favorite(SOURCE, True)
+    sources = await BroadcastTelemetryRepository.list_sources()
+    assert [s["source_id"] for s in sources] == [SOURCE, OTHER]
+    assert sources[0]["favorite"] is True and sources[1]["favorite"] is False
+    await _store(SOURCE, start + 100, "c")
+    assert (await BroadcastTelemetryRepository.list_sources())[0]["favorite"] is True
+    assert not await BroadcastTelemetryRepository.set_favorite("ffffffffffffffff", True)
+
+
+async def test_delete_removes_source_and_ignores_replays_until_it_sends_again(test_db):
+    start = _recent_epoch(8)
+    await _store(SOURCE, start, "a")
+    await _store(OTHER, start, "b")
+    await BroadcastTelemetryRepository.set_favorite(SOURCE, True)
+
+    deleted_at = start + 7200
+    assert await BroadcastTelemetryRepository.delete_source(SOURCE, now=deleted_at) == 1
+    assert [s["source_id"] for s in await BroadcastTelemetryRepository.list_sources()] == [OTHER]
+    assert await BroadcastTelemetryRepository.get_history(SOURCE, 0) == []
+
+    # A CoreScope poll offering the old packet (or any heard before the delete) is ignored.
+    assert not await _store(SOURCE, start, "a")
+    assert not await _store(SOURCE, deleted_at, "late-dup")
+    assert [s["source_id"] for s in await BroadcastTelemetryRepository.list_sources()] == [OTHER]
+
+    # Heard after the delete: it is sending again and comes back, without old samples
+    # and without its old favourite.
+    assert await _store(SOURCE, deleted_at + 1800, "new", first_epoch=deleted_at - 900)
+    sources = await BroadcastTelemetryRepository.list_sources()
+    back = next(s for s in sources if s["source_id"] == SOURCE)
+    assert back["favorite"] is False and back["packet_count"] == 1
+    epochs = [row["epoch"] for row in await BroadcastTelemetryRepository.get_history(SOURCE, 0)]
+    assert epochs == [deleted_at + 900]  # deleted_at - 900 was before the delete: dropped
+    assert await BroadcastTelemetryRepository.delete_source("ffffffffffffffff") == 0
+
+
+async def test_api_favorite_and_delete(test_db, client):
+    start = _recent_epoch(5)
+    await _store(SOURCE, start, "x")
+    async with client:
+        response = await client.put(
+            f"/api/broadcast-telemetry/sources/{SOURCE.upper()}/favorite", json={"favorite": True}
+        )
+        assert response.status_code == 200
+        assert response.json() == {"source_id": SOURCE, "favorite": True}
+        body = (await client.get("/api/broadcast-telemetry/sources")).json()
+        assert body["sources"][0]["favorite"] is True
+
+        missing = await client.put(
+            "/api/broadcast-telemetry/sources/ffffffffffffffff/favorite", json={"favorite": True}
+        )
+        assert missing.status_code == 404
+        bad = await client.put("/api/broadcast-telemetry/sources/zz/favorite", json={"favorite": 1})
+        assert bad.status_code in (400, 422)
+
+        response = await client.delete(f"/api/broadcast-telemetry/sources/{SOURCE}")
+        assert response.status_code == 200
+        assert response.json() == {"source_id": SOURCE, "packets_removed": 1}
+        assert (await client.get("/api/broadcast-telemetry/sources")).json()["sources"] == []
+        again = await client.delete(f"/api/broadcast-telemetry/sources/{SOURCE}")
+        assert again.status_code == 404
