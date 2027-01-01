@@ -17,10 +17,14 @@ from datetime import UTC, datetime
 
 import httpx
 
-from app.config import settings
 from app.decoder import parse_packet
 from app.repository import ContactRepository
-from app.repository.broadcast_telemetry import BroadcastTelemetryRepository, PacketMeta
+from app.repository.broadcast_telemetry import (
+    BroadcastTelemetryRepository,
+    PacketMeta,
+    set_keep_days,
+)
+from app.services import telemetry_config
 from app.telemetry_broadcast import (
     DecodedTelemetry,
     TelemetrySample,
@@ -41,6 +45,7 @@ _HTTP_TIMEOUT = httpx.Timeout(20.0, connect=5.0)
 class FeedStatus:
     label: str
     url: str
+    kind: str = "packets"
     last_poll_at: int | None = None
     last_success_at: int | None = None
     last_error: str | None = None
@@ -52,6 +57,7 @@ class FeedStatus:
 class _FeedState:
     statuses: dict[str, FeedStatus] = field(default_factory=dict)
     task: asyncio.Task | None = None
+    wake: asyncio.Event | None = None
 
 
 _state = _FeedState()
@@ -137,11 +143,11 @@ async def _store_corescope_packet(label: str, packet: dict) -> bool | None:
 
 
 async def poll_corescope(client: httpx.AsyncClient, label: str, base_url: str) -> FeedStatus:
-    status = _state.statuses.setdefault(label, FeedStatus(label=label, url=base_url))
+    status = _status(label, base_url, "packets")
     status.last_poll_at = int(time.time())
     newest = await BroadcastTelemetryRepository.latest_heard_at(label)
     if newest is None:
-        since = int(time.time()) - settings.telemetry_backfill_days * 86400
+        since = int(time.time()) - telemetry_config.current().backfill_days * 86400
     else:
         since = newest - _OVERLAP_SECONDS
     try:
@@ -204,7 +210,9 @@ def api_series_to_decoded(source_id: str, series: dict) -> DecodedTelemetry | No
         except (KeyError, TypeError, ValueError):
             continue
         v = point.get("v")
-        samples.append(TelemetrySample(t, float(v) if v is not None else None, point.get("s") or "missing"))
+        samples.append(
+            TelemetrySample(t, float(v) if v is not None else None, point.get("s") or "missing")
+        )
     if not samples:
         return None
     samples.sort(key=lambda s: s.epoch)
@@ -221,12 +229,14 @@ def api_series_to_decoded(source_id: str, series: dict) -> DecodedTelemetry | No
 
 async def poll_corescope_api(client: httpx.AsyncClient, label: str, base_url: str) -> FeedStatus:
     """Pull decoded readings from a CoreScope telemetry API (raw and channel)."""
-    status = _state.statuses.setdefault(label, FeedStatus(label=label, url=base_url))
+    status = _status(label, base_url, "api")
     status.last_poll_at = int(time.time())
     first_poll = await BroadcastTelemetryRepository.latest_heard_at(label) is None
-    days = settings.telemetry_backfill_days if first_poll else 2
+    days = telemetry_config.current().backfill_days if first_poll else 2
     try:
-        response = await client.get(f"{base_url}/api/telemetry/latest", params={"days": min(days, 365)})
+        response = await client.get(
+            f"{base_url}/api/telemetry/latest", params={"days": min(days, 365)}
+        )
         response.raise_for_status()
         repeaters = response.json().get("repeaters") or []
         for rep in repeaters:
@@ -237,6 +247,10 @@ async def poll_corescope_api(client: httpx.AsyncClient, label: str, base_url: st
             detail = await client.get(
                 f"{base_url}/api/nodes/{public_key}/telemetry", params={"days": min(days, 365)}
             )
+            if detail.status_code == 404:
+                # Listed but no per-node telemetry (yet): skip it, keep the others.
+                logger.debug("Telemetry API %s: no telemetry for %s", label, public_key[:12])
+                continue
             detail.raise_for_status()
             body = detail.json()
             via = ", ".join(body.get("via") or []) or "api"
@@ -286,9 +300,8 @@ async def resolve_names(client: httpx.AsyncClient) -> None:
         if contact is not None and contact.name:
             name, public_key, lat, lon = contact.name, contact.public_key, contact.lat, contact.lon
         else:
-            for _label, base_url in (
-                settings.telemetry_corescope_sources + settings.telemetry_corescope_api_sources
-            ):
+            config = telemetry_config.current()
+            for _label, base_url in config.enabled_feeds("packets") + config.enabled_feeds("api"):
                 try:
                     response = await client.get(
                         f"{base_url}/api/nodes/search", params={"q": source_id}
@@ -312,35 +325,89 @@ async def resolve_names(client: httpx.AsyncClient) -> None:
         )
 
 
+def _status(label: str, url: str, kind: str) -> FeedStatus:
+    status = _state.statuses.get(label)
+    if status is None or status.url != url or status.kind != kind:
+        status = _state.statuses[label] = FeedStatus(label=label, url=url, kind=kind)
+    return status
+
+
+def _sync_statuses(config: telemetry_config.TelemetryConfig) -> None:
+    """Show one status per enabled feed; drop feeds that were removed or turned off."""
+    wanted = {f.label: f for f in config.feeds if f.enabled}
+    for label in list(_state.statuses):
+        if label not in wanted:
+            del _state.statuses[label]
+    for feed in wanted.values():
+        _status(feed.label, feed.url, feed.kind)
+
+
+def _on_config_change(config: telemetry_config.TelemetryConfig) -> None:
+    set_keep_days(config.keep_days)
+    _sync_statuses(config)
+    if _state.wake is not None:
+        _state.wake.set()  # poll now with the new settings
+
+
 async def poll_once() -> None:
+    config = telemetry_config.current()
     async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-        for label, base_url in settings.telemetry_corescope_sources:
+        for label, base_url in config.enabled_feeds("packets"):
             await poll_corescope(client, label, base_url)
-        for label, base_url in settings.telemetry_corescope_api_sources:
+        for label, base_url in config.enabled_feeds("api"):
             await poll_corescope_api(client, label, base_url)
-        await resolve_names(client)
+        if config.enabled_feeds("packets") or config.enabled_feeds("api"):
+            await resolve_names(client)
 
 
 async def _loop() -> None:
+    wake = _state.wake = asyncio.Event()
     while True:
+        wake.clear()
         try:
             await poll_once()
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Telemetry feed poll failed")
-        await asyncio.sleep(settings.telemetry_poll_seconds)
+        try:
+            await asyncio.wait_for(
+                wake.wait(), timeout=telemetry_config.current().poll_minutes * 60
+            )
+        except TimeoutError:
+            pass
+
+
+async def test_feed(url: str, kind: str) -> tuple[bool, str]:
+    """Try a CoreScope address from the Settings page. Returns (ok, what was found)."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0)) as client:
+            if kind == "api":
+                response = await client.get(f"{url}/api/telemetry/latest", params={"days": 30})
+                response.raise_for_status()
+                count = len(response.json().get("repeaters") or [])
+                return True, f"Telemetry API answered: {count} repeaters in the last 30 days"
+            response = await client.get(
+                f"{url}/api/packets", params={"type": 15, "limit": 50, "order": "desc"}
+            )
+            response.raise_for_status()
+            body = response.json()
+            count = len(body.get("packets") or []) if isinstance(body, dict) else 0
+            return True, f"Packet feed answered: {count} recent custom packets"
+    except httpx.HTTPStatusError as exc:
+        hint = " (this CoreScope may not have the telemetry API)" if kind == "api" else ""
+        return False, f"HTTP {exc.response.status_code}{hint}"
+    except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        return False, f"{type(exc).__name__}: {exc}"[:300] or "No answer"
 
 
 def start_telemetry_feed() -> None:
-    sources = settings.telemetry_corescope_sources + settings.telemetry_corescope_api_sources
-    if not sources:
-        return
-    for label, url in sources:
-        _state.statuses.setdefault(label, FeedStatus(label=label, url=url))
+    telemetry_config.on_change(_on_config_change)
+    _on_config_change(telemetry_config.current())
     if _state.task is None or _state.task.done():
         _state.task = asyncio.create_task(_loop())
-        logger.info("Started telemetry feed from %s", ", ".join(label for label, _ in sources))
+        labels = [f.label for f in telemetry_config.current().feeds if f.enabled]
+        logger.info("Started telemetry feed (%s)", ", ".join(labels) or "no CoreScope feeds yet")
 
 
 async def stop_telemetry_feed() -> None:
@@ -352,3 +419,4 @@ async def stop_telemetry_feed() -> None:
         except asyncio.CancelledError:
             pass
     _state.task = None
+    _state.wake = None

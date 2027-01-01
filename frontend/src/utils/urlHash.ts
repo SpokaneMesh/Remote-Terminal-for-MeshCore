@@ -18,6 +18,7 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
   'local',
   'radio-app',
   'fanout',
+  'telemetry',
   'database',
   'statistics',
   'about',

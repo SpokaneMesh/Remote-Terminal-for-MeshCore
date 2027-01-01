@@ -25,6 +25,7 @@ import { SettingsRadioAppSection } from './settings/SettingsRadioAppSection';
 import { SettingsFanoutSection } from './settings/SettingsFanoutSection';
 import { SettingsDatabaseSection } from './settings/SettingsDatabaseSection';
 import { SettingsStatisticsSection } from './settings/SettingsStatisticsSection';
+import { SettingsTelemetrySection } from './settings/SettingsTelemetrySection';
 import { SettingsAboutSection } from './settings/SettingsAboutSection';
 
 interface SettingsModalBaseProps {
@@ -121,6 +122,7 @@ export function SettingsModal(props: SettingsModalProps) {
     'radio-app': false,
     fanout: false,
     database: false,
+    telemetry: false,
     statistics: false,
     about: false,
   });
@@ -316,6 +318,15 @@ export function SettingsModal(props: SettingsModalProps) {
               onHealthRefresh={onHealthRefresh}
               className={sectionContentClass}
             />
+          )}
+        </section>
+      )}
+
+      {shouldRenderSection('telemetry') && (
+        <section className={sectionWrapperClass}>
+          {renderSectionHeader('telemetry')}
+          {isSectionVisible('telemetry') && (
+            <SettingsTelemetrySection className={sectionContentClass} />
           )}
         </section>
       )}

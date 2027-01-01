@@ -16,23 +16,29 @@ import type {
   BroadcastTelemetryHistoryResponse,
   BroadcastTelemetryKind,
   BroadcastTelemetrySample,
+  BroadcastTelemetryDisplay,
   BroadcastTelemetrySource,
 } from '../types';
 import { cn } from '@/lib/utils';
 import { Button } from './ui/button';
 
 const REFRESH_MS = 60_000;
-const STALE_SECONDS = 7 * 86400;
-/** Battery marks agreed 2026-12-25 (same as the CoreScope battery alerts, CSCP-116). */
+const DEFAULT_STALE_DAYS = 7;
+/** Default battery marks (agreed 2026-12-25, same as the CoreScope battery alerts);
+ * each install can change them in Settings → Repeater Telemetry. */
 export const BATTERY_LOW_V = 3.4;
 export const BATTERY_CRITICAL_V = 3.2;
 
 export type BatteryLevel = 'ok' | 'low' | 'critical' | 'unknown';
 
-export function batteryLevel(volts: number | null | undefined): BatteryLevel {
+export function batteryLevel(
+  volts: number | null | undefined,
+  lowV: number = BATTERY_LOW_V,
+  criticalV: number = BATTERY_CRITICAL_V
+): BatteryLevel {
   if (volts == null || !Number.isFinite(volts)) return 'unknown';
-  if (volts < BATTERY_CRITICAL_V) return 'critical';
-  if (volts < BATTERY_LOW_V) return 'low';
+  if (volts < criticalV) return 'critical';
+  if (volts < lowV) return 'low';
   return 'ok';
 }
 
@@ -43,12 +49,11 @@ const BATTERY_ROW_CLASS: Record<BatteryLevel, string | false> = {
   critical: 'text-red-600 dark:text-red-400',
 };
 
-const BATTERY_TITLE: Record<BatteryLevel, string | undefined> = {
-  ok: undefined,
-  unknown: undefined,
-  low: 'Low battery (below 3.40 V)',
-  critical: 'Critical battery (below 3.20 V)',
-};
+function batteryTitle(level: BatteryLevel, lowV: number, criticalV: number): string | undefined {
+  if (level === 'low') return `Low battery (below ${lowV.toFixed(2)} V)`;
+  if (level === 'critical') return `Critical battery (below ${criticalV.toFixed(2)} V)`;
+  return undefined;
+}
 const DAY_OPTIONS = [7, 14, 30, 90] as const;
 
 interface SeriesConfig {
@@ -204,8 +209,8 @@ function FeedLine({ feeds }: { feeds: BroadcastTelemetryFeedStatus[] }) {
   if (feeds.length === 0) {
     return (
       <p className="text-xs text-muted-foreground">
-        No CoreScope feed configured (MESHCORE_TELEMETRY_CORESCOPE_URLS); only packets heard by this
-        radio are shown.
+        No CoreScope feed set up (Settings → Repeater Telemetry); only telemetry this radio hears is
+        shown.
       </p>
     );
   }
@@ -447,6 +452,10 @@ function SourceDetail({
 
 export function BroadcastTelemetryView() {
   const [sources, setSources] = useState<BroadcastTelemetrySource[] | null>(null);
+  const [display, setDisplay] = useState<BroadcastTelemetryDisplay | null>(null);
+  const lowV = display?.battery_low_v ?? BATTERY_LOW_V;
+  const criticalV = display?.battery_critical_v ?? BATTERY_CRITICAL_V;
+  const staleDays = display?.stale_days ?? DEFAULT_STALE_DAYS;
   const [feeds, setFeeds] = useState<BroadcastTelemetryFeedStatus[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -457,6 +466,7 @@ export function BroadcastTelemetryView() {
     try {
       const res = await api.broadcastTelemetrySources();
       setSources(res.sources);
+      setDisplay(res.display ?? null);
       setFeeds(res.feeds);
       setError(null);
     } catch (e: unknown) {
@@ -570,8 +580,8 @@ export function BroadcastTelemetryView() {
               </thead>
               <tbody>
                 {sources.map((s) => {
-                  const stale = now - s.last_heard_at > STALE_SECONDS;
-                  const level = batteryLevel(s.latest.battery?.value);
+                  const stale = now - s.last_heard_at > staleDays * 86400;
+                  const level = batteryLevel(s.latest.battery?.value, lowV, criticalV);
                   return (
                     <tr
                       key={s.source_id}
@@ -607,7 +617,7 @@ export function BroadcastTelemetryView() {
                           'py-1.5 pr-3 text-right tabular-nums',
                           level === 'critical' && 'font-semibold'
                         )}
-                        title={BATTERY_TITLE[level]}
+                        title={batteryTitle(level, lowV, criticalV)}
                       >
                         {formatValue('battery', s.latest.battery?.value)}
                       </td>

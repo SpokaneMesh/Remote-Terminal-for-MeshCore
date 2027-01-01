@@ -597,7 +597,12 @@ export interface TelemetryHistoryEntry {
   data: Record<string, number> & { lpp_sensors?: TelemetryLppSensor[] };
 }
 
-export type BroadcastTelemetryKind = 'battery' | 'temperature' | 'noise' | 'external_voltage' | 'external_current';
+export type BroadcastTelemetryKind =
+  | 'battery'
+  | 'temperature'
+  | 'noise'
+  | 'external_voltage'
+  | 'external_current';
 
 export interface BroadcastTelemetryLatest {
   epoch: number;
@@ -624,9 +629,12 @@ export interface BroadcastTelemetrySource {
   series: { kind: BroadcastTelemetryKind; channel: number }[];
 }
 
+export type BroadcastTelemetryFeedKind = 'api' | 'packets';
+
 export interface BroadcastTelemetryFeedStatus {
   label: string;
   url: string;
+  kind?: BroadcastTelemetryFeedKind;
   last_poll_at: number | null;
   last_success_at: number | null;
   last_error: string | null;
@@ -634,9 +642,38 @@ export interface BroadcastTelemetryFeedStatus {
   packets_stored: number;
 }
 
+export interface BroadcastTelemetryDisplay {
+  battery_low_v: number;
+  battery_critical_v: number;
+  stale_days: number;
+}
+
 export interface BroadcastTelemetrySourcesResponse {
   sources: BroadcastTelemetrySource[];
   feeds: BroadcastTelemetryFeedStatus[];
+  display?: BroadcastTelemetryDisplay | null;
+}
+
+/** Settings → Repeater Telemetry (SpokaneMesh fork). */
+export interface BroadcastTelemetryFeedConfig {
+  label: string;
+  url: string;
+  kind: BroadcastTelemetryFeedKind;
+  enabled: boolean;
+}
+
+export interface BroadcastTelemetryConfig extends BroadcastTelemetryDisplay {
+  feeds: BroadcastTelemetryFeedConfig[];
+  poll_minutes: number;
+  backfill_days: number;
+  keep_days: number;
+}
+
+export interface BroadcastTelemetrySettingsResponse {
+  config: BroadcastTelemetryConfig;
+  /** False while the server's MESHCORE_TELEMETRY_* environment variables still apply. */
+  saved: boolean;
+  defaults: BroadcastTelemetryConfig;
 }
 
 export interface BroadcastTelemetrySample {

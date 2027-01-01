@@ -3,10 +3,12 @@
 import time
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from app.repository.broadcast_telemetry import BroadcastTelemetryRepository
-from app.services.telemetry_feed import feed_statuses
+from app.services import telemetry_config
+from app.services.telemetry_config import TelemetryConfig, TelemetryFeed
+from app.services.telemetry_feed import feed_statuses, test_feed
 
 router = APIRouter(prefix="/broadcast-telemetry", tags=["broadcast-telemetry"])
 
@@ -43,6 +45,7 @@ class BroadcastTelemetrySource(BaseModel):
 class FeedStatusModel(BaseModel):
     label: str
     url: str
+    kind: str = "packets"
     last_poll_at: int | None = None
     last_success_at: int | None = None
     last_error: str | None = None
@@ -50,9 +53,16 @@ class FeedStatusModel(BaseModel):
     packets_stored: int = 0
 
 
+class TelemetryDisplay(BaseModel):
+    battery_low_v: float
+    battery_critical_v: float
+    stale_days: int
+
+
 class BroadcastTelemetrySourcesResponse(BaseModel):
     sources: list[BroadcastTelemetrySource]
     feeds: list[FeedStatusModel]
+    display: TelemetryDisplay | None = None
 
 
 class BroadcastTelemetrySample(BaseModel):
@@ -98,6 +108,7 @@ async def list_sources() -> BroadcastTelemetrySourcesResponse:
     return BroadcastTelemetrySourcesResponse(
         sources=[BroadcastTelemetrySource(**s) for s in sources],
         feeds=[FeedStatusModel(**vars(f)) for f in feed_statuses()],
+        display=_display(telemetry_config.current()),
     )
 
 
@@ -150,3 +161,76 @@ async def delete_source(source_id: str) -> DeleteSourceResponse:
     if removed == 0:
         raise HTTPException(status_code=404, detail="No telemetry for this source")
     return DeleteSourceResponse(source_id=sid, packets_removed=removed)
+
+
+# ── Settings (Settings page → Repeater Telemetry) ───────────────────────────
+
+
+def _display(config: TelemetryConfig) -> TelemetryDisplay:
+    return TelemetryDisplay(
+        battery_low_v=config.battery_low_v,
+        battery_critical_v=config.battery_critical_v,
+        stale_days=config.stale_days,
+    )
+
+
+class TelemetrySettingsResponse(BaseModel):
+    config: TelemetryConfig
+    saved: bool = Field(
+        description="False while the MESHCORE_TELEMETRY_* environment variables still apply"
+    )
+    defaults: TelemetryConfig
+
+
+class FeedTestRequest(BaseModel):
+    url: str
+    kind: str = "api"
+
+    @field_validator("kind")
+    @classmethod
+    def _kind(cls, value: str) -> str:
+        if value not in ("api", "packets"):
+            raise ValueError("kind must be api or packets")
+        return value
+
+
+class FeedTestResponse(BaseModel):
+    ok: bool
+    detail: str
+
+
+def _settings_response() -> TelemetrySettingsResponse:
+    return TelemetrySettingsResponse(
+        config=telemetry_config.current(),
+        saved=telemetry_config.is_saved(),
+        defaults=TelemetryConfig(),
+    )
+
+
+@router.get("/settings", response_model=TelemetrySettingsResponse)
+async def get_settings() -> TelemetrySettingsResponse:
+    return _settings_response()
+
+
+@router.put("/settings", response_model=TelemetrySettingsResponse)
+async def put_settings(body: TelemetryConfig) -> TelemetrySettingsResponse:
+    """Save the settings; feeds are polled again right away."""
+    await telemetry_config.save(body)
+    return _settings_response()
+
+
+@router.delete("/settings", response_model=TelemetrySettingsResponse)
+async def reset_settings() -> TelemetrySettingsResponse:
+    """Forget saved settings and use the server's environment variables again."""
+    await telemetry_config.reset()
+    return _settings_response()
+
+
+@router.post("/settings/test-feed", response_model=FeedTestResponse)
+async def test_feed_endpoint(body: FeedTestRequest) -> FeedTestResponse:
+    try:
+        url = TelemetryFeed(label="test", url=body.url, kind=body.kind).url  # type: ignore[arg-type]
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ok, detail = await test_feed(url, body.kind)
+    return FeedTestResponse(ok=ok, detail=detail)

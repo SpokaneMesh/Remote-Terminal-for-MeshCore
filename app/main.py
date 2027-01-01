@@ -121,6 +121,12 @@ async def lifespan(app: FastAPI):
 
     await ensure_default_channels()
     await start_radio_stats_sampling()
+    try:
+        from app.services import telemetry_config
+
+        await telemetry_config.load()
+    except Exception:
+        logger.warning("Failed to load Repeater Telemetry settings; using defaults", exc_info=True)
     start_telemetry_feed()
 
     # Always start connection monitor (even if initial connection failed)

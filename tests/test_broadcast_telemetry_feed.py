@@ -9,7 +9,8 @@ import pytest
 from app.models import CONTACT_TYPE_REPEATER
 from app.repository import ContactRepository
 from app.repository.broadcast_telemetry import BroadcastTelemetryRepository, PacketMeta
-from app.services import telemetry_feed
+from app.services import telemetry_config, telemetry_feed
+from app.services.telemetry_config import TelemetryConfig, TelemetryFeed
 from app.telemetry_broadcast import decode_telemetry_payload
 
 SOURCE = "744f7c7f27327fdf"
@@ -172,9 +173,9 @@ async def test_resolve_names_prefers_contacts_then_corescope(test_db):
         )
 
     with patch.object(
-        type(telemetry_feed.settings),
-        "telemetry_corescope_sources",
-        property(lambda self: [("scope4", "http://scope4")]),
+        telemetry_config._state,
+        "config",
+        TelemetryConfig(feeds=[TelemetryFeed(label="scope4", url="http://scope4", kind="packets")]),
     ):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             await telemetry_feed.resolve_names(client)
@@ -317,3 +318,181 @@ async def test_api_favorite_and_delete(test_db, client):
         assert (await client.get("/api/broadcast-telemetry/sources")).json()["sources"] == []
         again = await client.delete(f"/api/broadcast-telemetry/sources/{SOURCE}")
         assert again.status_code == 404
+
+
+# ── Settings (SpokaneMesh fork) ─────────────────────────────────────────────
+
+
+@pytest.fixture
+def fresh_config():
+    saved = (telemetry_config._state.config, telemetry_config._state.saved)
+    telemetry_config._state.config, telemetry_config._state.saved = None, False
+    yield
+    telemetry_config._state.config, telemetry_config._state.saved = saved
+
+
+async def test_settings_default_to_env_until_saved(test_db, fresh_config):
+    with (
+        patch.object(telemetry_config.settings, "telemetry_corescope_urls", "scope4=http://s4/"),
+        patch.object(telemetry_config.settings, "telemetry_corescope_api_urls", "scope3=http://s3"),
+        patch.object(telemetry_config.settings, "telemetry_poll_seconds", 90),
+    ):
+        config = await telemetry_config.load()
+        assert not telemetry_config.is_saved()
+        assert [(f.label, f.url, f.kind) for f in config.feeds] == [
+            ("scope4", "http://s4", "packets"),
+            ("scope3", "http://s3", "api"),
+        ]
+        assert config.poll_minutes == 2
+
+        await telemetry_config.save(
+            TelemetryConfig(
+                feeds=[TelemetryFeed(label="inwmesh", url="https://scope.inwmesh.org")],
+                keep_days=30,
+            )
+        )
+        reloaded = await telemetry_config.load()
+        assert telemetry_config.is_saved()
+        assert reloaded.enabled_feeds("api") == [("inwmesh", "https://scope.inwmesh.org")]
+        assert reloaded.keep_days == 30
+
+        await telemetry_config.reset()
+        assert not telemetry_config.is_saved()
+        assert telemetry_config.current().feeds[0].label == "scope4"
+
+
+def test_settings_validation():
+    with pytest.raises(ValueError, match="own name"):
+        TelemetryConfig(
+            feeds=[
+                TelemetryFeed(label="a", url="http://x"),
+                TelemetryFeed(label="A", url="http://y", kind="packets"),
+            ]
+        )
+    with pytest.raises(ValueError, match="below the low mark"):
+        TelemetryConfig(battery_low_v=3.3, battery_critical_v=3.3)
+    with pytest.raises(ValueError, match="http"):
+        TelemetryFeed(label="a", url="ftp://x")
+    with pytest.raises(ValueError, match="plain address"):
+        TelemetryFeed(label="a", url="https://user:pw@x")
+    with pytest.raises(ValueError, match="Name"):
+        TelemetryFeed(label="bad name", url="http://x")
+    assert TelemetryFeed(label="x", url=" https://x/ ").url == "https://x"
+
+
+async def test_disabled_and_removed_feeds_are_not_polled(test_db, fresh_config):
+    polled = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        polled.append(request.url.host)
+        return httpx.Response(200, json={"packets": [], "repeaters": []})
+
+    await telemetry_config.save(
+        TelemetryConfig(
+            feeds=[
+                TelemetryFeed(label="on", url="http://on", kind="packets"),
+                TelemetryFeed(label="off", url="http://off", kind="api", enabled=False),
+            ]
+        )
+    )
+    telemetry_feed._on_config_change(telemetry_config.current())
+    real_client = httpx.AsyncClient
+    with patch.object(
+        telemetry_feed.httpx,
+        "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    ):
+        await telemetry_feed.poll_once()
+    assert polled == ["on"]
+    assert [s.label for s in telemetry_feed.feed_statuses()] == ["on"]
+
+
+async def test_api_settings_endpoints(test_db, client, fresh_config):
+    async with client:
+        body = (await client.get("/api/broadcast-telemetry/settings")).json()
+        assert body["saved"] is False
+        assert body["defaults"]["battery_low_v"] == 3.4
+
+        new = {
+            "feeds": [{"label": "inwmesh", "url": "https://scope.inwmesh.org/", "kind": "api"}],
+            "poll_minutes": 10,
+            "backfill_days": 30,
+            "keep_days": 120,
+            "battery_low_v": 3.5,
+            "battery_critical_v": 3.3,
+            "stale_days": 3,
+        }
+        response = await client.put("/api/broadcast-telemetry/settings", json=new)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["saved"] is True
+        assert body["config"]["feeds"][0]["url"] == "https://scope.inwmesh.org"
+        assert body["config"]["feeds"][0]["enabled"] is True
+
+        sources = (await client.get("/api/broadcast-telemetry/sources")).json()
+        assert sources["display"] == {
+            "battery_low_v": 3.5,
+            "battery_critical_v": 3.3,
+            "stale_days": 3,
+        }
+
+        bad = await client.put(
+            "/api/broadcast-telemetry/settings", json={**new, "battery_critical_v": 3.6}
+        )
+        assert bad.status_code == 422
+
+        response = await client.delete("/api/broadcast-telemetry/settings")
+        assert response.json()["saved"] is False
+
+        bad_url = await client.post(
+            "/api/broadcast-telemetry/settings/test-feed", json={"url": "file:///etc/passwd"}
+        )
+        assert bad_url.status_code == 400
+
+
+async def test_test_feed_reports_answers_and_errors():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/telemetry/latest":
+            return httpx.Response(200, json={"repeaters": [{}, {}]})
+        return httpx.Response(404)
+
+    real_client = httpx.AsyncClient
+    with patch.object(
+        telemetry_feed.httpx,
+        "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    ):
+        assert await telemetry_feed.test_feed("http://x", "api") == (
+            True,
+            "Telemetry API answered: 2 repeaters in the last 30 days",
+        )
+        ok, detail = await telemetry_feed.test_feed("http://x", "packets")
+        assert not ok and detail == "HTTP 404"
+
+
+async def test_api_feed_skips_a_repeater_without_node_telemetry(test_db):
+    now = int(time.time())
+    key_missing = "aa" * 32
+    key_ok = "bb" * 32
+    series = {
+        "kind": "battery",
+        "channel": 1,
+        "samples": [{"t": now - 600, "v": 4.1, "s": "value"}],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/telemetry/latest":
+            return httpx.Response(
+                200, json={"repeaters": [{"public_key": key_missing}, {"public_key": key_ok}]}
+            )
+        if key_missing in request.url.path:
+            return httpx.Response(404, json={"error": "not found"})
+        return httpx.Response(
+            200, json={"series": [series], "last_received": telemetry_feed._iso(now - 600)}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        status = await telemetry_feed.poll_corescope_api(client, "pub", "http://pub")
+    assert status.last_error is None
+    ids = [s["source_id"] for s in await BroadcastTelemetryRepository.list_sources()]
+    assert ids == [key_ok[:16]]

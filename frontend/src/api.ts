@@ -2,6 +2,9 @@ import type {
   AppSettings,
   BroadcastTelemetryHistoryResponse,
   BroadcastTelemetrySourcesResponse,
+  BroadcastTelemetryConfig,
+  BroadcastTelemetryFeedKind,
+  BroadcastTelemetrySettingsResponse,
   AppSettingsUpdate,
   BulkCreateHashtagChannelsResult,
   Channel,
@@ -81,7 +84,13 @@ async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
     let errorMessage = errorText || res.statusText;
     try {
       const errorJson = JSON.parse(errorText);
-      if (errorJson.detail) {
+      if (Array.isArray(errorJson.detail)) {
+        // Validation errors (422): a list of {msg}; show the messages.
+        errorMessage = errorJson.detail
+          .map((e: { msg?: string }) => String(e?.msg ?? '').replace(/^Value error, /, ''))
+          .filter(Boolean)
+          .join('; ');
+      } else if (errorJson.detail) {
         errorMessage = errorJson.detail;
       }
     } catch {
@@ -486,6 +495,22 @@ export const api = {
       `/broadcast-telemetry/sources/${sourceId}/favorite`,
       { method: 'PUT', body: JSON.stringify({ favorite }) }
     ),
+  broadcastTelemetrySettings: () =>
+    fetchJson<BroadcastTelemetrySettingsResponse>('/broadcast-telemetry/settings'),
+  saveBroadcastTelemetrySettings: (config: BroadcastTelemetryConfig) =>
+    fetchJson<BroadcastTelemetrySettingsResponse>('/broadcast-telemetry/settings', {
+      method: 'PUT',
+      body: JSON.stringify(config),
+    }),
+  resetBroadcastTelemetrySettings: () =>
+    fetchJson<BroadcastTelemetrySettingsResponse>('/broadcast-telemetry/settings', {
+      method: 'DELETE',
+    }),
+  testBroadcastTelemetryFeed: (url: string, kind: BroadcastTelemetryFeedKind) =>
+    fetchJson<{ ok: boolean; detail: string }>('/broadcast-telemetry/settings/test-feed', {
+      method: 'POST',
+      body: JSON.stringify({ url, kind }),
+    }),
   deleteBroadcastTelemetrySource: (sourceId: string) =>
     fetchJson<{ source_id: string; packets_removed: number }>(
       `/broadcast-telemetry/sources/${sourceId}`,

@@ -130,7 +130,7 @@ describe('BroadcastTelemetryView', () => {
     mocks.api.broadcastTelemetrySources.mockResolvedValue({ sources: [], feeds: [] });
     render(<BroadcastTelemetryView />);
     expect(await screen.findByText(/No telemetry packets yet/)).toBeInTheDocument();
-    expect(screen.getByText(/No CoreScope feed configured/)).toBeInTheDocument();
+    expect(screen.getByText(/No CoreScope feed set up/)).toBeInTheDocument();
   });
 });
 
@@ -295,5 +295,25 @@ describe('battery colours', () => {
       'text-red-600'
     );
     expect(screen.getByTitle('Low battery (below 3.40 V)')).toHaveTextContent('3.35');
+  });
+});
+
+describe('battery colours follow the saved settings', () => {
+  it('uses the marks the server sends', async () => {
+    mocks.api.broadcastTelemetrySources.mockResolvedValue({
+      sources: [
+        {
+          ...SOURCE,
+          name: 'Mid',
+          latest: { ...SOURCE.latest, battery: { ...SOURCE.latest.battery!, value: 3.45 } },
+        },
+      ],
+      feeds: [],
+      display: { battery_low_v: 3.5, battery_critical_v: 3.3, stale_days: 7 },
+    });
+    render(<BroadcastTelemetryView />);
+    const row = await screen.findByRole('button', { name: 'Show telemetry for Mid' });
+    expect(row.getAttribute('data-battery')).toBe('low');
+    expect(screen.getByTitle('Low battery (below 3.50 V)')).toBeInTheDocument();
   });
 });

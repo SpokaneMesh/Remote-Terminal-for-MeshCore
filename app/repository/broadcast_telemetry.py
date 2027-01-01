@@ -9,7 +9,13 @@ from app.database import db
 from app.telemetry_broadcast import BATTERY, NOISE, TEMPERATURE, DecodedTelemetry
 
 # Samples older than this are pruned when new packets arrive.
+# History kept (Settings → Repeater Telemetry, "keep_days"); set by telemetry_config.
 _MAX_SAMPLE_AGE_SECONDS = 90 * 86400
+
+
+def set_keep_days(days: int) -> None:
+    global _MAX_SAMPLE_AGE_SECONDS
+    _MAX_SAMPLE_AGE_SECONDS = int(days) * 86400
 
 
 @dataclass(frozen=True)
@@ -282,3 +288,31 @@ class BroadcastTelemetryRepository:
             ):
                 pass
         return removed
+
+    # ── Settings row (Settings page → Repeater Telemetry) ──────────────────
+
+    @staticmethod
+    async def get_settings_json() -> str | None:
+        async with db.readonly() as conn:
+            async with conn.execute(
+                "SELECT config FROM broadcast_telemetry_settings WHERE id = 1"
+            ) as cursor:
+                row = await cursor.fetchone()
+        return row["config"] if row else None
+
+    @staticmethod
+    async def save_settings_json(config_json: str) -> None:
+        async with db.tx() as conn:
+            await conn.execute(
+                """
+                INSERT INTO broadcast_telemetry_settings (id, config, updated_at) VALUES (1, ?, ?)
+                ON CONFLICT (id) DO UPDATE SET
+                    config = excluded.config, updated_at = excluded.updated_at
+                """,
+                (config_json, int(time.time())),
+            )
+
+    @staticmethod
+    async def delete_settings() -> None:
+        async with db.tx() as conn:
+            await conn.execute("DELETE FROM broadcast_telemetry_settings WHERE id = 1")
