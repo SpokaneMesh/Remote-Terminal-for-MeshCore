@@ -219,3 +219,63 @@ def decode_telemetry_packet(raw_packet: bytes) -> DecodedTelemetry | None:
     if info is None or info.payload_type != PayloadType.RAW_CUSTOM:
         return None
     return decode_telemetry_payload(info.payload)
+
+
+# ── Channel telemetry (inwmesh/meshcore-firmware) ───────────────────────────
+# GRP_DATA datagrams on a channel (default #inwm-telemetry) with data type
+# 0xFF54; the inner blob is an unchanged TTB1/TVB1/... block. Same AES-128-ECB
+# + 2-byte HMAC as channel text. Matches CoreScope's decoder (e18063a6).
+
+CHANNEL_TELEMETRY_DATA_TYPE = 0xFF54
+DEFAULT_TELEMETRY_CHANNEL = "#inwm-telemetry"
+
+
+def hashtag_channel_key(name: str) -> bytes:
+    """Key of a #hashtag channel: first 16 bytes of SHA-256 of its name."""
+    import hashlib
+
+    return hashlib.sha256(name.encode("utf-8")).digest()[:16]
+
+
+def channel_key_from_setting(value: str) -> bytes:
+    """'#name' (hashtag channel) or a 32-hex-digit private channel secret."""
+    value = value.strip()
+    if value.startswith("#"):
+        return hashtag_channel_key(value)
+    return bytes.fromhex(value)
+
+
+def channel_hash(key: bytes) -> int:
+    import hashlib
+
+    return hashlib.sha256(key).digest()[0]
+
+
+def decrypt_group_data(payload: bytes, key: bytes) -> tuple[int, bytes] | None:
+    """Decrypt a GRP_DATA payload. Returns (data_type, blob) or None."""
+    import hashlib
+    import hmac
+
+    from Crypto.Cipher import AES
+
+    if len(payload) < 3 + 16 or payload[0] != channel_hash(key):
+        return None
+    mac, ciphertext = payload[1:3], payload[3:]
+    if len(ciphertext) % 16 != 0:
+        return None
+    if hmac.new(key + bytes(16), ciphertext, hashlib.sha256).digest()[:2] != mac:
+        return None
+    plain = AES.new(key, AES.MODE_ECB).decrypt(ciphertext)
+    data_type = int.from_bytes(plain[0:2], "little")
+    data_len = plain[2]
+    if 3 + data_len > len(plain):
+        return None
+    return data_type, plain[3 : 3 + data_len]
+
+
+def decode_channel_telemetry(payload: bytes, key: bytes) -> DecodedTelemetry | None:
+    """Decode a GRP_DATA payload carrying channel telemetry, or None."""
+    result = decrypt_group_data(payload, key)
+    if result is None or result[0] != CHANNEL_TELEMETRY_DATA_TYPE:
+        return None
+    return decode_telemetry_payload(result[1])

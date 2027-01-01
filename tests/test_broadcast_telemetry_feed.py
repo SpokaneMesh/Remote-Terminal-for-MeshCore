@@ -1,5 +1,6 @@
 """Storage, CoreScope feed and API for repeater telemetry broadcasts."""
 
+import asyncio
 import time
 from unittest.mock import patch
 
@@ -343,7 +344,7 @@ async def test_settings_default_to_env_until_saved(test_db, fresh_config):
             ("scope4", "http://s4", "packets"),
             ("scope3", "http://s3", "api"),
         ]
-        assert config.poll_minutes == 2
+        assert config.poll_hours == 3  # never below the 3-hour floor
 
         await telemetry_config.save(
             TelemetryConfig(
@@ -415,7 +416,7 @@ async def test_api_settings_endpoints(test_db, client, fresh_config):
 
         new = {
             "feeds": [{"label": "inwmesh", "url": "https://scope.inwmesh.org/", "kind": "api"}],
-            "poll_minutes": 10,
+            "poll_hours": 6,
             "backfill_days": 30,
             "keep_days": 120,
             "battery_low_v": 3.5,
@@ -496,3 +497,137 @@ async def test_api_feed_skips_a_repeater_without_node_telemetry(test_db):
     assert status.last_error is None
     ids = [s["source_id"] for s in await BroadcastTelemetryRepository.list_sources()]
     assert ids == [key_ok[:16]]
+
+
+# ── Channel telemetry heard by our radio (SpokaneMesh fork) ─────────────────
+
+
+def _channel_packet(block: bytes, channel: str = "#inwm-telemetry", data_type: int = 0xFF54):
+    import hashlib
+    import hmac
+
+    from Crypto.Cipher import AES
+
+    from app.telemetry_broadcast import channel_key_from_setting
+
+    key = channel_key_from_setting(channel)
+    inner = data_type.to_bytes(2, "little") + bytes([len(block)]) + block
+    inner += bytes(-len(inner) % 16)
+    ct = AES.new(key, AES.MODE_ECB).encrypt(inner)
+    mac = hmac.new(key + bytes(16), ct, hashlib.sha256).digest()[:2]
+    payload = bytes([hashlib.sha256(key).digest()[0]]) + mac + ct
+    # 0x18 = GRP_DATA, transport flood; 4 transport-code bytes; path_len 0
+    raw = bytes([0x18, 0xB9, 0x21, 0x00, 0x00, 0x00]) + payload
+    return raw, payload
+
+
+def test_channel_telemetry_decodes_and_rejects_other_keys_and_types():
+    from app.telemetry_broadcast import channel_key_from_setting, decode_channel_telemetry
+
+    start = _recent_epoch(4)
+    block = _payload(b"TVB1", start, [200, 210])
+    _raw, payload = _channel_packet(block)
+    key = channel_key_from_setting("#inwm-telemetry")
+    decoded = decode_channel_telemetry(payload, key)
+    assert decoded is not None and decoded.source_id == SOURCE and decoded.kind == "battery"
+    assert decode_channel_telemetry(payload, channel_key_from_setting("#other")) is None
+    _raw, other_type = _channel_packet(block, data_type=0xFF00)
+    assert decode_channel_telemetry(other_type, key) is None
+    secret = "00112233445566778899aabbccddeeff"
+    _raw, private = _channel_packet(block, channel=secret)
+    assert decode_channel_telemetry(private, channel_key_from_setting(secret)) is not None
+
+
+async def test_radio_channel_telemetry_is_stored_for_configured_channels(test_db, fresh_config):
+    start = _recent_epoch(4)
+    raw, payload = _channel_packet(_payload(b"TVB1", start, [200, 210]))
+    await telemetry_config.save(TelemetryConfig())  # default: #inwm-telemetry
+    telemetry_feed._on_config_change(telemetry_config.current())
+    assert await telemetry_feed.record_radio_channel_packet(
+        raw, payload, "radio:abc", start + 4000, snr=5.0, rssi=-90, path_length=2
+    )
+    sources = await BroadcastTelemetryRepository.list_sources()
+    assert sources[0]["last_origin"] == "radio"
+    assert sources[0]["last_observer"] == "this radio (#inwm-telemetry)"
+
+    await telemetry_config.save(TelemetryConfig(channels=[]))
+    telemetry_feed._on_config_change(telemetry_config.current())
+    raw2, payload2 = _channel_packet(_payload(b"TTB1", start, [55, 56]))
+    assert not await telemetry_feed.record_radio_channel_packet(
+        raw2, payload2, "radio:def", start + 4000, snr=None, rssi=None, path_length=0
+    )
+
+
+async def test_backfill_decodes_packets_the_radio_logged(test_db, fresh_config):
+    from app.repository.raw_packets import RawPacketRepository
+
+    start = _recent_epoch(4)
+    raw, _ = _channel_packet(_payload(b"TVB1", start, [200, 210]))
+    await RawPacketRepository.create(raw, start + 3600)
+    await RawPacketRepository.create(bytes([0x11, 0x00]) + b"not telemetry", start + 3600)
+    await telemetry_config.save(TelemetryConfig())
+    telemetry_feed._on_config_change(telemetry_config.current())
+    if telemetry_feed._state.backfill_task:
+        await telemetry_feed._state.backfill_task
+    assert await telemetry_feed.backfill_radio_channel_telemetry(30) == 0  # already done
+    sources = await BroadcastTelemetryRepository.list_sources()
+    assert [s["source_id"] for s in sources] == [SOURCE]
+
+
+def test_channel_setting_validation():
+    assert TelemetryConfig(channels=[" #INWM-Telemetry ", ""]).channels == ["#inwm-telemetry"]
+    with pytest.raises(ValueError, match="32-digit hex"):
+        TelemetryConfig(channels=["inwm-telemetry"])
+    with pytest.raises(ValueError, match="twice"):
+        TelemetryConfig(channels=["#a", "#A"])
+    with pytest.raises(ValueError):
+        TelemetryConfig(poll_hours=2)
+
+
+async def test_manual_refresh_is_limited_to_every_10_minutes(test_db, fresh_config):
+    calls = []
+
+    async def fake_poll():
+        calls.append(1)
+        telemetry_feed._state.last_poll_done_at = now
+
+    now = 1_800_000_000
+    telemetry_feed._state.last_manual_at = None
+    telemetry_feed._state.last_poll_done_at = None
+    assert (await telemetry_feed.refresh_now(now))[0] is False  # no feed set up
+    await telemetry_config.save(
+        TelemetryConfig(feeds=[TelemetryFeed(label="pub", url="http://pub")])
+    )
+    with patch.object(telemetry_feed, "poll_once", fake_poll):
+        assert await telemetry_feed.refresh_now(now) == (True, "Feeds checked.")
+        checked, detail = await telemetry_feed.refresh_now(now + 60)
+        assert not checked and "9 min" in detail
+        assert (await telemetry_feed.refresh_now(now + 601))[0] is True
+    assert len(calls) == 2
+
+
+async def test_loop_waits_the_configured_hours_and_wakes_on_change(test_db, fresh_config):
+    polls = []
+
+    async def fake_poll():
+        polls.append(1)
+
+    await telemetry_config.save(TelemetryConfig(poll_hours=6))
+    slept = []
+    real_timeout = asyncio.timeout
+
+    def spy_timeout(seconds):
+        slept.append(seconds)
+        return real_timeout(0.05)
+
+    with (
+        patch.object(telemetry_feed, "poll_once", fake_poll),
+        patch.object(telemetry_feed.asyncio, "timeout", spy_timeout),
+    ):
+        task = asyncio.create_task(telemetry_feed._loop())
+        await asyncio.sleep(0.12)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert slept and slept[0] == 6 * 3600
+    assert len(polls) >= 2

@@ -28,6 +28,9 @@ from app.services import telemetry_config
 from app.telemetry_broadcast import (
     DecodedTelemetry,
     TelemetrySample,
+    channel_hash,
+    channel_key_from_setting,
+    decode_channel_telemetry,
     decode_telemetry_packet,
     is_telemetry_payload,
 )
@@ -58,6 +61,11 @@ class _FeedState:
     statuses: dict[str, FeedStatus] = field(default_factory=dict)
     task: asyncio.Task | None = None
     wake: asyncio.Event | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_poll_done_at: int | None = None
+    last_manual_at: int | None = None
+    channel_keys: list[tuple[str, bytes, int]] = field(default_factory=list)
+    backfill_task: asyncio.Task | None = None
 
 
 _state = _FeedState()
@@ -342,22 +350,40 @@ def _sync_statuses(config: telemetry_config.TelemetryConfig) -> None:
         _status(feed.label, feed.url, feed.kind)
 
 
+def _channel_label(value: str) -> str:
+    return value if value.startswith("#") else f"private {value[:4]}…"
+
+
 def _on_config_change(config: telemetry_config.TelemetryConfig) -> None:
     set_keep_days(config.keep_days)
     _sync_statuses(config)
+    old = [k for _, k, _ in _state.channel_keys]
+    keys = []
+    for value in config.channels:
+        key = channel_key_from_setting(value)
+        keys.append((_channel_label(value), key, channel_hash(key)))
+    _state.channel_keys = keys
+    if [k for _, k, _ in keys] != old and keys:
+        _start_backfill(config.backfill_days)
     if _state.wake is not None:
         _state.wake.set()  # poll now with the new settings
 
 
 async def poll_once() -> None:
+    async with _state.lock:
+        await _poll_once_locked()
+        _state.last_poll_done_at = int(time.time())
+
+
+async def _poll_once_locked() -> None:
     config = telemetry_config.current()
     async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
         for label, base_url in config.enabled_feeds("packets"):
             await poll_corescope(client, label, base_url)
         for label, base_url in config.enabled_feeds("api"):
             await poll_corescope_api(client, label, base_url)
-        if config.enabled_feeds("packets") or config.enabled_feeds("api"):
-            await resolve_names(client)
+        # Names come from our contacts first, then from any CoreScope feed.
+        await resolve_names(client)
 
 
 async def _loop() -> None:
@@ -371,11 +397,125 @@ async def _loop() -> None:
         except Exception:
             logger.exception("Telemetry feed poll failed")
         try:
-            await asyncio.wait_for(
-                wake.wait(), timeout=telemetry_config.current().poll_minutes * 60
-            )
+            async with asyncio.timeout(telemetry_config.current().poll_hours * 3600):
+                await wake.wait()
         except TimeoutError:
             pass
+
+
+MANUAL_REFRESH_SECONDS = 600
+
+
+async def refresh_now(now: int | None = None) -> tuple[bool, str]:
+    """Check the CoreScope feeds now (the page's refresh button), at most every 10 min."""
+    config = telemetry_config.current()
+    if not (config.enabled_feeds("packets") or config.enabled_feeds("api")):
+        return False, "No CoreScope feed is set up."
+    now = int(now if now is not None else time.time())
+    last = max(_state.last_manual_at or 0, _state.last_poll_done_at or 0)
+    wait = last + MANUAL_REFRESH_SECONDS - now
+    if wait > 0:
+        return False, f"Feeds were checked recently; next manual check in {max(1, wait // 60)} min."
+    _state.last_manual_at = now
+    await poll_once()
+    return True, "Feeds checked."
+
+
+async def record_radio_channel_packet(
+    raw_bytes: bytes,
+    payload: bytes,
+    packet_hash: str,
+    heard_at: int,
+    *,
+    snr: float | None,
+    rssi: float | None,
+    path_length: int | None,
+) -> bool:
+    """Store channel telemetry (GRP_DATA 0xFF54) heard by our own radio."""
+    if not payload:
+        return False
+    for label, key, chash in _state.channel_keys:
+        if payload[0] != chash:
+            continue
+        decoded = decode_channel_telemetry(payload, key)
+        if decoded is None:
+            continue
+        return await BroadcastTelemetryRepository.record(
+            decoded,
+            PacketMeta(
+                packet_hash=packet_hash,
+                heard_at=heard_at,
+                origin="radio",
+                raw_hex=raw_bytes.hex(),
+                observer=f"this radio ({label})",
+                snr=snr,
+                rssi=rssi,
+                hops=path_length,
+            ),
+        )
+    return False
+
+
+async def backfill_radio_channel_telemetry(days: int) -> int:
+    """Decode channel telemetry from packets the radio logged before (raw_packets)."""
+    from app.decoder import PayloadType
+    from app.path_utils import calculate_packet_hash
+
+    stored = 0
+    since = int(time.time()) - days * 86400
+    after_id = 0
+    while True:
+        rows = await BroadcastTelemetryRepository.logged_packets_since(since, after_id)
+        if not rows:
+            break
+        after_id = rows[-1][0]
+        for _id, ts, data in rows:
+            if not data or (data[0] >> 2) & 0x0F != PayloadType.GROUP_DATA:
+                continue
+            stored += await _backfill_one(data, ts, calculate_packet_hash)
+        await asyncio.sleep(0)
+    if stored:
+        logger.info(
+            "Channel telemetry: decoded %d logged packets from the last %d days", stored, days
+        )
+        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
+            await resolve_names(client)
+    return stored
+
+
+async def _backfill_one(data: bytes, ts: int, calculate_packet_hash) -> int:
+    from app.decoder import PayloadType
+
+    info = parse_packet(data)
+    if info is None or info.payload_type != PayloadType.GROUP_DATA:
+        return 0
+    ok = await record_radio_channel_packet(
+        data,
+        info.payload,
+        f"radio:{calculate_packet_hash(data).lower()}",
+        ts,
+        snr=None,
+        rssi=None,
+        path_length=info.path_length,
+    )
+    return 1 if ok else 0
+
+
+def _start_backfill(days: int) -> None:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _state.backfill_task is not None and not _state.backfill_task.done():
+        return
+
+    async def run() -> None:
+        try:
+            await backfill_radio_channel_telemetry(days)
+        except Exception:
+            logger.warning("Channel telemetry backfill failed", exc_info=True)
+
+    _state.backfill_task = asyncio.create_task(run())
 
 
 async def test_feed(url: str, kind: str) -> tuple[bool, str]:

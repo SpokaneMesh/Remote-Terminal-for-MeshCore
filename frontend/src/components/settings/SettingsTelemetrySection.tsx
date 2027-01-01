@@ -25,7 +25,7 @@ const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/;
 const MAX_FEEDS = 10;
 
 type NumberField =
-  | 'poll_minutes'
+  | 'poll_hours'
   | 'backfill_days'
   | 'keep_days'
   | 'battery_low_v'
@@ -34,7 +34,7 @@ type NumberField =
 
 const NUMBER_LIMITS: Record<NumberField, [number, number, boolean]> = {
   // [min, max, integer]
-  poll_minutes: [1, 1440, true],
+  poll_hours: [3, 168, true],
   backfill_days: [1, 365, true],
   keep_days: [7, 3650, true],
   battery_low_v: [2.5, 5, false],
@@ -42,12 +42,21 @@ const NUMBER_LIMITS: Record<NumberField, [number, number, boolean]> = {
   stale_days: [1, 90, true],
 };
 
-type Draft = { feeds: BroadcastTelemetryFeedConfig[] } & Record<NumberField, string>;
+type Draft = { feeds: BroadcastTelemetryFeedConfig[]; channels: string[] } & Record<
+  NumberField,
+  string
+>;
+
+export const DEFAULT_TELEMETRY_CHANNEL = '#inwm-telemetry';
+const HASHTAG_RE = /^#[A-Za-z0-9][A-Za-z0-9_-]{0,30}$/;
+const SECRET_RE = /^[0-9a-fA-F]{32}$/;
+const MAX_CHANNELS = 5;
 
 function toDraft(config: BroadcastTelemetryConfig): Draft {
   return {
     feeds: config.feeds.map((f) => ({ ...f })),
-    poll_minutes: String(config.poll_minutes),
+    channels: [...(config.channels ?? [])],
+    poll_hours: String(config.poll_hours),
     backfill_days: String(config.backfill_days),
     keep_days: String(config.keep_days),
     battery_low_v: config.battery_low_v.toFixed(2),
@@ -91,10 +100,23 @@ export function validateDraft(
       errors.push(`${which}: the address must start with http:// or https://`);
     }
   });
+  const channels: string[] = [];
+  draft.channels.forEach((raw) => {
+    const value = raw.trim().toLowerCase();
+    if (!value) return;
+    if (!HASHTAG_RE.test(value) && !SECRET_RE.test(value)) {
+      errors.push(`Channel "${raw.trim()}": use #name or a 32-digit hex secret.`);
+    } else if (channels.includes(value)) {
+      errors.push(`Channel ${value} is listed twice.`);
+    } else {
+      channels.push(value);
+    }
+  });
   if (errors.length) return { config: null, errors };
   return {
     config: {
       feeds: feeds.map((f) => ({ ...f, url: f.url.replace(/\/+$/, '') })),
+      channels,
       ...numbers,
     },
     errors: [],
@@ -102,7 +124,7 @@ export function validateDraft(
 }
 
 const FIELD_NAMES: Record<NumberField, string> = {
-  poll_minutes: 'Check feeds every (minutes)',
+  poll_hours: 'Check feeds every (hours)',
   backfill_days: 'First fetch goes back (days)',
   keep_days: 'Keep history for (days)',
   battery_low_v: 'Yellow below (V)',
@@ -295,9 +317,8 @@ export function SettingsTelemetrySection({ className }: { className?: string }) 
         <div>
           <h3 className="text-base font-semibold tracking-tight">CoreScope feeds</h3>
           <p className="text-[0.8125rem] text-muted-foreground">
-            Repeaters send telemetry to nearby observers, so this radio hears little of it. A
-            CoreScope collects what every observer hears. Without a feed, only telemetry this radio
-            hears is shown.
+            A CoreScope adds what this radio can't hear: repeaters out of its range and telemetry
+            sent straight to one observer. Without a feed, only telemetry this radio hears is shown.
           </p>
         </div>
 
@@ -414,15 +435,89 @@ export function SettingsTelemetrySection({ className }: { className?: string }) 
       <Separator className="my-4" />
 
       <div className="space-y-3">
+        <div>
+          <h3 className="text-base font-semibold tracking-tight">Telemetry channels</h3>
+          <p className="text-[0.8125rem] text-muted-foreground">
+            Repeaters running our firmware send telemetry on a channel, by default{' '}
+            <code>{DEFAULT_TELEMETRY_CHANNEL}</code>. This radio decodes what it hears on the
+            channels listed here, no CoreScope needed. Use <code>#name</code> for a public channel
+            or the 32-digit hex secret of a private one (set on the repeater with{' '}
+            <code>set telemetry.channel</code>). The channels don&apos;t need to be added to the
+            radio.
+          </p>
+        </div>
+        {draft.channels.length === 0 && (
+          <p className="text-sm italic text-muted-foreground">
+            None: telemetry sent on a channel is ignored.
+          </p>
+        )}
+        {draft.channels.map((ch, i) => (
+          <div key={i} className="flex items-center gap-2" data-testid="telemetry-channel">
+            <Input
+              aria-label={`Telemetry channel ${i + 1}`}
+              value={ch}
+              placeholder="#inwm-telemetry"
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  channels: draft.channels.map((c, j) => (j === i ? e.target.value : c)),
+                })
+              }
+              className="max-w-xs font-mono"
+              type={SECRET_RE.test(ch.trim()) ? 'password' : 'text'}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label={`Remove channel ${ch || i + 1}`}
+              onClick={() =>
+                setDraft({ ...draft, channels: draft.channels.filter((_, j) => j !== i) })
+              }
+            >
+              <Trash2 className="h-4 w-4" />
+            </Button>
+          </div>
+        ))}
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={draft.channels.length >= MAX_CHANNELS}
+            onClick={() => setDraft({ ...draft, channels: [...draft.channels, ''] })}
+          >
+            <Plus className="mr-1 h-4 w-4" /> Add channel
+          </Button>
+          {!draft.channels.some((c) => c.trim().toLowerCase() === DEFAULT_TELEMETRY_CHANNEL) && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={draft.channels.length >= MAX_CHANNELS}
+              onClick={() =>
+                setDraft({ ...draft, channels: [...draft.channels, DEFAULT_TELEMETRY_CHANNEL] })
+              }
+            >
+              <Plus className="mr-1 h-4 w-4" /> Add {DEFAULT_TELEMETRY_CHANNEL}
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <Separator className="my-4" />
+
+      <div className="space-y-3">
         <h3 className="text-base font-semibold tracking-tight">Checking and history</h3>
         <div className="flex flex-wrap gap-4">
-          <NumberInput field="poll_minutes" draft={draft} onChange={setNumber} />
+          <NumberInput field="poll_hours" draft={draft} onChange={setNumber} />
           <NumberInput field="backfill_days" draft={draft} onChange={setNumber} />
           <NumberInput field="keep_days" draft={draft} onChange={setNumber} />
         </div>
         <p className="text-xs text-muted-foreground">
-          &quot;First fetch&quot; applies when a feed is new. Older readings are deleted after the
-          history period.
+          Feeds are checked every few hours to go easy on CoreScope (3 hours at most often); the
+          refresh button on the Repeater Telemetry page checks now, at most every 10 minutes.
+          &quot;First fetch&quot; applies when a feed or channel is new. Older readings are deleted
+          after the history period.
         </p>
       </div>
 

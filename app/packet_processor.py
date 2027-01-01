@@ -57,7 +57,7 @@ from app.services.messages import (
 from app.services.messages import (
     create_message_from_decrypted as _create_message_from_decrypted,
 )
-from app.services.telemetry_feed import record_radio_packet
+from app.services.telemetry_feed import record_radio_channel_packet, record_radio_packet
 from app.telemetry_broadcast import is_telemetry_payload
 from app.websocket import broadcast_error, broadcast_event
 
@@ -442,6 +442,21 @@ async def process_raw_packet(
             )
         except Exception:
             logger.warning("Failed to store telemetry packet %d", packet_id, exc_info=True)
+
+    elif payload_type == PayloadType.GROUP_DATA and packet_info is not None:
+        # Channel telemetry (GRP_DATA 0xFF54 on #inwm-telemetry or a configured channel).
+        try:
+            await record_radio_channel_packet(
+                raw_bytes,
+                packet_info.payload,
+                f"radio:{pkt_hash.lower()}",
+                ts,
+                snr=snr,
+                rssi=rssi,
+                path_length=packet_info.path_length,
+            )
+        except Exception:
+            logger.warning("Failed to store channel telemetry %d", packet_id, exc_info=True)
 
     # Always broadcast raw packet for the packet feed UI (even duplicates)
     # This enables the frontend cracker to see all incoming packets in real-time

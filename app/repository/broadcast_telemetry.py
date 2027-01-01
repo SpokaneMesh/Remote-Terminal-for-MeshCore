@@ -316,3 +316,16 @@ class BroadcastTelemetryRepository:
     async def delete_settings() -> None:
         async with db.tx() as conn:
             await conn.execute("DELETE FROM broadcast_telemetry_settings WHERE id = 1")
+
+    @staticmethod
+    async def logged_packets_since(
+        since: int, after_id: int = 0, limit: int = 2000
+    ) -> list[tuple[int, int, bytes]]:
+        """(id, timestamp, data) of raw packets our radio logged, oldest id first."""
+        async with db.readonly() as conn:
+            async with conn.execute(
+                "SELECT id, timestamp, data FROM raw_packets WHERE timestamp >= ? AND id > ?"
+                " ORDER BY id LIMIT ?",
+                (since, after_id, limit),
+            ) as cursor:
+                return [(r[0], r[1], bytes(r[2])) for r in await cursor.fetchall()]

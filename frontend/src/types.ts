@@ -664,7 +664,9 @@ export interface BroadcastTelemetryFeedConfig {
 
 export interface BroadcastTelemetryConfig extends BroadcastTelemetryDisplay {
   feeds: BroadcastTelemetryFeedConfig[];
-  poll_minutes: number;
+  /** Channels whose telemetry datagrams this radio decodes: "#name" or a 32-hex secret. */
+  channels: string[];
+  poll_hours: number;
   backfill_days: number;
   keep_days: number;
 }

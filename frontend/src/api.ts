@@ -506,6 +506,10 @@ export const api = {
     fetchJson<BroadcastTelemetrySettingsResponse>('/broadcast-telemetry/settings', {
       method: 'DELETE',
     }),
+  refreshBroadcastTelemetry: () =>
+    fetchJson<{ checked: boolean; detail: string }>('/broadcast-telemetry/refresh', {
+      method: 'POST',
+    }),
   testBroadcastTelemetryFeed: (url: string, kind: BroadcastTelemetryFeedKind) =>
     fetchJson<{ ok: boolean; detail: string }>('/broadcast-telemetry/settings/test-feed', {
       method: 'POST',

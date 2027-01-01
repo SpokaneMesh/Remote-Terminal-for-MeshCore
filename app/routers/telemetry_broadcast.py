@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 from app.repository.broadcast_telemetry import BroadcastTelemetryRepository
 from app.services import telemetry_config
 from app.services.telemetry_config import TelemetryConfig, TelemetryFeed
-from app.services.telemetry_feed import feed_statuses, test_feed
+from app.services.telemetry_feed import feed_statuses, refresh_now, test_feed
 
 router = APIRouter(prefix="/broadcast-telemetry", tags=["broadcast-telemetry"])
 
@@ -234,3 +234,15 @@ async def test_feed_endpoint(body: FeedTestRequest) -> FeedTestResponse:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     ok, detail = await test_feed(url, body.kind)
     return FeedTestResponse(ok=ok, detail=detail)
+
+
+class RefreshResponse(BaseModel):
+    checked: bool
+    detail: str
+
+
+@router.post("/refresh", response_model=RefreshResponse)
+async def refresh_feeds() -> RefreshResponse:
+    """Check the CoreScope feeds now (at most every 10 minutes per install)."""
+    checked, detail = await refresh_now()
+    return RefreshResponse(checked=checked, detail=detail)

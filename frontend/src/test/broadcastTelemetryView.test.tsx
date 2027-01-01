@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
     broadcastTelemetryHistory: vi.fn(),
     setBroadcastTelemetryFavorite: vi.fn(),
     deleteBroadcastTelemetrySource: vi.fn(),
+    refreshBroadcastTelemetry: vi.fn(),
   },
 }));
 
@@ -315,5 +316,46 @@ describe('battery colours follow the saved settings', () => {
     const row = await screen.findByRole('button', { name: 'Show telemetry for Mid' });
     expect(row.getAttribute('data-battery')).toBe('low');
     expect(screen.getByTitle('Low battery (below 3.50 V)')).toBeInTheDocument();
+  });
+});
+
+describe('refresh button', () => {
+  it('asks the server to check the feeds and shows its answer', async () => {
+    mocks.api.broadcastTelemetrySources.mockResolvedValue({
+      sources: [SOURCE],
+      feeds: [
+        {
+          label: 'inwmesh',
+          url: 'https://x',
+          last_poll_at: null,
+          last_success_at: null,
+          last_error: null,
+          packets_seen: 0,
+          packets_stored: 0,
+        },
+      ],
+    });
+    mocks.api.refreshBroadcastTelemetry.mockResolvedValue({
+      checked: false,
+      detail: 'Feeds were checked recently; next manual check in 7 min.',
+    });
+    render(<BroadcastTelemetryView />);
+    await screen.findByText('Mount Catherine');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByTestId('refresh-notice')).toHaveTextContent(
+      'next manual check in 7 min'
+    );
+    expect(mocks.api.refreshBroadcastTelemetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('only reloads when no feed is set up', async () => {
+    mocks.api.refreshBroadcastTelemetry.mockReset();
+    mocks.api.broadcastTelemetrySources.mockClear();
+    mocks.api.broadcastTelemetrySources.mockResolvedValue({ sources: [SOURCE], feeds: [] });
+    render(<BroadcastTelemetryView />);
+    await screen.findByText('Mount Catherine');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(mocks.api.broadcastTelemetrySources).toHaveBeenCalledTimes(2));
+    expect(mocks.api.refreshBroadcastTelemetry).not.toHaveBeenCalled();
   });
 });

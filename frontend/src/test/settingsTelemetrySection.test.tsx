@@ -22,7 +22,8 @@ import type { BroadcastTelemetryConfig } from '../types';
 
 const DEFAULTS: BroadcastTelemetryConfig = {
   feeds: [],
-  poll_minutes: 5,
+  channels: ['#inwm-telemetry'],
+  poll_hours: 6,
   backfill_days: 60,
   keep_days: 90,
   battery_low_v: 3.4,
@@ -32,7 +33,8 @@ const DEFAULTS: BroadcastTelemetryConfig = {
 
 const draftOf = (over: Partial<Record<string, string>> = {}) => ({
   feeds: [],
-  poll_minutes: '5',
+  channels: ['#inwm-telemetry'],
+  poll_hours: '6',
   backfill_days: '60',
   keep_days: '90',
   battery_low_v: '3.40',
@@ -54,14 +56,14 @@ describe('validateDraft', () => {
 
   it('explains what is wrong', () => {
     const r = validateDraft({
-      ...draftOf({ battery_critical_v: '3.5', poll_minutes: '0', keep_days: '1.5' }),
+      ...draftOf({ battery_critical_v: '3.5', poll_hours: '1', keep_days: '1.5' }),
       feeds: [
         { label: 'a', url: 'ftp://x', kind: 'api', enabled: true },
         { label: 'A', url: 'http://y', kind: 'packets', enabled: true },
       ],
     });
     expect(r.config).toBeNull();
-    expect(r.errors.join('\n')).toMatch(/between 1 and 1440/);
+    expect(r.errors.join('\n')).toMatch(/between 3 and 168/);
     expect(r.errors.join('\n')).toMatch(/must be between 7 and 3650|whole number/);
     expect(r.errors.join('\n')).toMatch(/must be below the yellow/);
     expect(r.errors.join('\n')).toMatch(/http:\/\/ or https:\/\//);
@@ -148,5 +150,33 @@ describe('SettingsTelemetrySection', () => {
     expect(await screen.findByTestId('telemetry-env-note')).toBeInTheDocument();
     expect(screen.getByLabelText('Keep history for (days)')).toHaveValue(90);
     confirm.mockRestore();
+  });
+
+  it('edits the telemetry channels', async () => {
+    const saved = { ...DEFAULTS, channels: ['#inwm-telemetry', '#other'] };
+    mocks.api.saveBroadcastTelemetrySettings.mockResolvedValue({
+      config: saved,
+      saved: true,
+      defaults: DEFAULTS,
+    });
+    render(<SettingsTelemetrySection />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Add channel' }));
+    fireEvent.change(screen.getByLabelText('Telemetry channel 2'), { target: { value: 'nohash' } });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/#name or a 32-digit hex/);
+    fireEvent.change(screen.getByLabelText('Telemetry channel 2'), { target: { value: '#Other' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(mocks.api.saveBroadcastTelemetrySettings).toHaveBeenCalledWith(
+        expect.objectContaining({ channels: ['#inwm-telemetry', '#other'] })
+      )
+    );
+  });
+
+  it('offers to put the default channel back after removing it', async () => {
+    render(<SettingsTelemetrySection />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove channel #inwm-telemetry' }));
+    expect(screen.getByText(/telemetry sent on a channel is ignored/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Add #inwm-telemetry' }));
+    expect(screen.getByLabelText('Telemetry channel 1')).toHaveValue('#inwm-telemetry');
   });
 });

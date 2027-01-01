@@ -460,6 +460,7 @@ export function BroadcastTelemetryView() {
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -475,6 +476,21 @@ export function BroadcastTelemetryView() {
       setLoading(false);
     }
   }, []);
+
+  // The refresh button also asks the server to check its CoreScope feeds now
+  // (limited server-side to once per 10 minutes); the list then reloads.
+  const refresh = useCallback(async () => {
+    if (feeds.length > 0) {
+      setLoading(true);
+      try {
+        const res = await api.refreshBroadcastTelemetry();
+        setNotice(res.detail);
+      } catch (e: unknown) {
+        setNotice(e instanceof Error ? e.message : String(e));
+      }
+    }
+    await load();
+  }, [feeds.length, load]);
 
   useEffect(() => {
     void load();
@@ -527,14 +543,24 @@ export function BroadcastTelemetryView() {
           </p>
           <div className="mt-1">
             <FeedLine feeds={feeds} />
+            {notice && (
+              <p className="text-xs text-muted-foreground" data-testid="refresh-notice">
+                {notice}
+              </p>
+            )}
           </div>
         </div>
         <Button
           size="sm"
           variant="outline"
-          onClick={() => void load()}
+          onClick={() => void refresh()}
           disabled={loading}
           aria-label="Refresh"
+          title={
+            feeds.length
+              ? 'Check the CoreScope feeds now (at most every 10 minutes) and reload'
+              : 'Reload'
+          }
         >
           <RefreshCw className={cn('h-4 w-4', loading && 'animate-spin')} />
         </Button>
