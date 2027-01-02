@@ -11,6 +11,7 @@ import {
   type KeyboardEvent,
 } from 'react';
 import { Button } from './ui/button';
+import { EmojiPicker, useIsDesktopPointer } from './EmojiPicker';
 import { toast } from './ui/sonner';
 import { cn } from '@/lib/utils';
 import {
@@ -60,6 +61,27 @@ export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(fu
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const isDesktop = useIsDesktopPointer();
+
+  /** Insert an emoji at the cursor (or replace the selection) and keep typing after it. */
+  const insertEmoji = useCallback((emoji: string) => {
+    const el = textareaRef.current;
+    const start = el?.selectionStart ?? null;
+    const end = el?.selectionEnd ?? null;
+    let caret = 0;
+    setText((prev) => {
+      const s = start ?? prev.length;
+      const e = end ?? prev.length;
+      caret = s + emoji.length;
+      return prev.slice(0, s) + emoji + prev.slice(e);
+    });
+    requestAnimationFrame(() => {
+      const node = textareaRef.current;
+      if (!node) return;
+      node.focus();
+      node.setSelectionRange(caret, caret);
+    });
+  }, []);
 
   /** Resize textarea to fit content, clamped between 1 row and ~6 rows. */
   const autoResize = useCallback(() => {
@@ -208,6 +230,7 @@ export const MessageInput = forwardRef<MessageInputHandle, MessageInputProps>(fu
       autoComplete="off"
     >
       <div className="flex gap-2 items-end">
+        {isDesktop && <EmojiPicker onPick={insertEmoji} disabled={disabled || sending} />}
         <textarea
           ref={textareaRef}
           name="chat-message-input"
